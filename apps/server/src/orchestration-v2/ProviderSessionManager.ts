@@ -66,6 +66,7 @@ import {
   type McpProviderSessionTools,
 } from "@t3tools/provider-core/server/mcpSession";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as LearningRecall from "../learning/LearningRecall.ts";
 import * as McpGateway from "../mcp/McpGateway.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import {
@@ -534,6 +535,7 @@ export const layerWithOptions = (
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      const learningRecall = yield* Effect.serviceOption(LearningRecall.LearningRecall);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
       const withEnvironmentReferences = Effect.fn(
@@ -605,6 +607,51 @@ export const layerWithOptions = (
             Effect.map((settings) => settings.agentFeedback.mode),
             Effect.orElseSucceed(() => "off" as const),
           );
+      /** Whether a conversation that had learnings still has them: a compaction drops them. */
+      const learningsDelivered = (
+        input: Pick<ProviderAdapter.ProviderAdapterTurnInput, "threadId" | "providerThread">,
+      ) =>
+        projectionStore
+          .getThreadRecords(input.threadId, ["providerTurns", "turnItems"], {
+            providerTurnThreadIds: [input.providerThread.id],
+            latestProviderTurnOnly: true,
+            turnItemTypes: ["compaction"],
+            turnItemStatuses: ["completed"],
+          })
+          .pipe(
+            // The turn after an earlier compaction has already given them again.
+            Effect.map(
+              ({ providerTurns: [latest], turnItems }) =>
+                latest === undefined ||
+                !turnItems.some((item) => item.providerTurnId === latest.id),
+            ),
+            Effect.orElseSucceed(() => true),
+          );
+      /** `firstMessage` is null when the agent has worked already, so it keeps what it had. */
+      const withLearnings = <
+        Input extends Pick<
+          ProviderAdapter.ProviderAdapterTurnInput,
+          "threadId" | "appThread" | "providerThread"
+        >,
+      >(
+        input: Input,
+        firstMessage: string | null,
+      ): Effect.Effect<Input> =>
+        Option.isNone(learningRecall)
+          ? Effect.succeed(input)
+          : Effect.gen(function* () {
+              const learnings = yield* learningRecall.value.blockForThread({
+                threadId: input.threadId,
+                projectId: input.appThread.projectId,
+                firstMessage,
+              });
+              if (learnings === "") return input;
+              return {
+                ...input,
+                learnings,
+                learningsDelivered: firstMessage === null && (yield* learningsDelivered(input)),
+              };
+            });
       const mcpProjectFor = (settings: ServerSettingsValue, thread: OrchestrationV2AppThread) => ({
         id: thread.projectId,
         servers: new Set(
@@ -3168,8 +3215,20 @@ export const layerWithOptions = (
           startTurn: (input) =>
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
-                Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.andThen(
+                  Effect.all([
+                    agentFeedbackMode,
+                    withLearnings(
+                      input,
+                      (input.nativeThreadHasTurns ?? input.runOrdinal > 1)
+                        ? null
+                        : input.message.text.slice(input.inlineContextLength ?? 0),
+                    ),
+                  ]),
+                ),
+                Effect.flatMap(([agentFeedback, turn]) =>
+                  runtime.startTurn({ ...turn, agentFeedback }),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
@@ -3178,7 +3237,8 @@ export const layerWithOptions = (
             : {
                 resumeTurn: (input: ProviderAdapter.ProviderAdapterResumeTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.resumeTurn!(input).pipe(
+                    withLearnings(input, null).pipe(
+                      Effect.flatMap(runtime.resumeTurn!),
                       turnMetrics("resume", input.modelSelection.model),
                     ),
                   ),
@@ -3188,7 +3248,8 @@ export const layerWithOptions = (
             : {
                 compactThread: (input: ProviderAdapter.ProviderAdapterTurnInput) =>
                   busyTurn(input, () =>
-                    runtime.compactThread!(input).pipe(
+                    withLearnings(input, null).pipe(
+                      Effect.flatMap(runtime.compactThread!),
                       turnMetrics("compact", input.modelSelection.model),
                     ),
                   ),

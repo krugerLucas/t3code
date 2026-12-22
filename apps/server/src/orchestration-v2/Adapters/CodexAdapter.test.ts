@@ -297,19 +297,25 @@ describe("CodexAdapter runtime policy", () => {
     }),
   );
 
-  it.effect("sends MCP app model context as untrusted Codex context", () =>
+  it.effect("sends MCP app model context and learnings as untrusted Codex context", () =>
     Effect.gen(function* () {
       const policy = { runtimeMode: "full-access", interactionMode: "default", cwd: null } as const;
       const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
       const appContext = [{ key: "mcp_app_todos_list_todos_item-1", text: "Filtered to overdue" }];
+      const wrapped = (...lines: ReadonlyArray<string>) =>
+        ["<past_learnings>", ...lines, "</past_learnings>"].join("\n");
+      const [first, second] = ["a".repeat(3_000), "b".repeat(3_000)] as const;
       const alone = yield* CodexAdapter.buildCodexTurnStartParams({
         nativeThreadId: "native-app-context",
         codexInput: [{ type: "text", text: "what's on my list?" }],
         runtimePolicy: policy,
         modelSelection,
         appContext,
+        learnings: wrapped(first, second),
       });
       assert.deepEqual(alone.additionalContext, {
+        t3_code_learnings_01: { kind: "untrusted", value: wrapped(first) },
+        t3_code_learnings_02: { kind: "untrusted", value: wrapped(second) },
         "mcp_app_todos_list_todos_item-1": { kind: "untrusted", value: "Filtered to overdue" },
       });
       const withT3 = yield* CodexAdapter.buildCodexTurnStartParams({

@@ -268,7 +268,10 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   t3CodeOrchestrationInstructions,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildRuntimeInstructions,
+  splitLearnings,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   extractStreamedToolField,
   mcpToolPresentation,
@@ -2868,7 +2871,12 @@ Text you write before a tool call may reach the user only as a one-line summary.
 // Claude reads a CLAUDE.md that names a missing browser CLI as the user asking for it, and installs it.
 const CLAUDE_BROWSER_INSTRUCTIONS = `${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()} A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.`;
 
-// Native subagents start from their task, not this session's system prompt.
+// Claude Code saves a longer text from one hook to a file and shows the subagent only its start.
+// It counts characters, which are never more than the bytes.
+const CLAUDE_HOOK_CONTEXT_MAX_BYTES = 10_000;
+
+// Native subagents start from their task, not this session's system prompt. The hooks must resolve
+// at once: Claude Code puts their texts in the order they finish.
 const subagentInstructions =
   (additionalContext: string): HookCallback =>
   () =>
@@ -2896,6 +2904,7 @@ export function makeClaudeQueryOptions(input: {
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   readonly agentFeedback?: AgentFeedbackMode;
+  readonly learnings?: string | undefined;
   /** The thread's T3 MCP session holds the `preview` capability. */
   readonly browserToolsAvailable?: boolean;
   /** The thread's T3 MCP session holds the `device` capability. */
@@ -3016,6 +3025,14 @@ export function makeClaudeQueryOptions(input: {
       ? { ...input.environment, CLAUDE_CODE_ENABLE_CFC: "1" }
       : input.environment;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
+  // Claude's subagents do not get the system prompt below.
+  const subagentContext = [
+    [
+      ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
+      ...(deviceInstructions ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH] : []),
+    ].join("\n\n"),
+    ...splitLearnings(input.learnings ?? "", CLAUDE_HOOK_CONTEXT_MAX_BYTES),
+  ].filter((text) => text !== "");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -3073,6 +3090,7 @@ export function makeClaudeQueryOptions(input: {
           harness: "Claude Code",
           agentFeedback,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
+          learnings: input.learnings,
         }) +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
@@ -3088,27 +3106,12 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(subagentContext.length > 0 || input.onStop !== undefined
       ? {
           hooks: {
-            ...(deviceInstructions || browserInstructions
-              ? {
-                  SubagentStart: [
-                    {
-                      hooks: [
-                        subagentInstructions(
-                          [
-                            ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
-                            ...(deviceInstructions
-                              ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
-                              : []),
-                          ].join("\n\n"),
-                        ),
-                      ],
-                    },
-                  ],
-                }
-              : {}),
+            ...(subagentContext.length === 0
+              ? {}
+              : { SubagentStart: [{ hooks: subagentContext.map(subagentInstructions) }] }),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
           },
         }
@@ -3183,6 +3186,7 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__t3_project_list",
   "mcp__t3-code__t3_project_read",
   "mcp__t3-code__t3_thread_search",
+  "mcp__t3-code__t3_learning_search",
   "mcp__t3-code__t3_preview_list",
   "mcp__t3-code__t3_environment_read",
   "mcp__t3-code__t3_environment_links",
@@ -16181,6 +16185,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
+            learnings: turnInput.learnings,
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
             nativeThreadId,

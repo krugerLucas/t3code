@@ -268,6 +268,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       let thread: OrchestrationV2ProviderThread | undefined;
       let hasT3Mcp = false;
       let hasBrowserTools = false;
+      // Turn text stays in the conversation, so the learnings go in once until it is compacted.
+      // Undefined until this runtime sends or loses them; `learningsDelivered` then tells.
+      let learningsSent: boolean | undefined;
       let active: ActiveTurn | undefined;
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
       let latestSubscriptionUsage: MuseSubscriptionUsage | undefined;
@@ -770,6 +773,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         } else if (item.kind === "reasoning") {
           turnItem = { ...base, type: "reasoning", text, streaming };
         } else if (item.kind === "compaction") {
+          if (status === "completed") learningsSent = false;
           turnItem = {
             ...base,
             type: "compaction",
@@ -2154,6 +2158,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
               turnInput.runtimePolicy.workspace?.extraRoots ?? [],
               (root) => museCanonicalPath(root).pipe(Effect.flatMap(museWorkspaceRoot)),
             );
+            const learnings =
+              (learningsSent ?? turnInput.learningsDelivered) ? undefined : turnInput.learnings;
+            if (learnings !== undefined) learningsSent = true;
             const result = yield* request(
               "turn/start",
               {
@@ -2167,6 +2174,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                         model: session.model ?? undefined,
                         reasoningEffort: effort,
                         runtimePolicy: turnInput.runtimePolicy,
+                        learnings,
                       }) +
                       (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : ""),
                   },
@@ -2191,6 +2199,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           }
         }).pipe(
           Effect.onError((cause) => {
+            learningsSent = false;
             const error = Cause.squash(cause);
             const detail = isProtocolError(error)
               ? error.detail

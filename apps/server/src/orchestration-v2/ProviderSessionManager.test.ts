@@ -15,6 +15,7 @@ import {
   ProviderInstanceId,
   type ProviderSessionId,
   ThreadId,
+  TurnItemId,
   ServerSettingsError,
   type ThreadToolOverrides,
   type McpServerProjectOverrides,
@@ -46,6 +47,7 @@ import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as LearningRecall from "../learning/LearningRecall.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -66,7 +68,7 @@ import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
-import { makeRun } from "../../testkit/PersistenceFixtures.ts";
+import { makeRun, turnItemUpdatedEvent } from "../../testkit/PersistenceFixtures.ts";
 import { layerRealGit } from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -456,6 +458,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly runtimeIdleTimeoutMs?: number;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly turnLearnings?: Array<readonly [string | undefined, boolean | undefined]>;
     readonly prepareCompaction?: ProviderAdapter.ProviderAdapterSessionRuntime["prepareCompaction"];
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
@@ -547,6 +550,13 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
         }
 
         const archivedNativeThreadIds = new Set<string | null | undefined>();
+        const startTurn = ({
+          learnings,
+          learningsDelivered,
+        }: Pick<ProviderAdapter.ProviderAdapterTurnInput, "learnings" | "learningsDelivered">) => {
+          options.turnLearnings?.push([learnings, learningsDelivered]);
+          return options.startTurn ?? Effect.void;
+        };
         return {
           instanceId: ProviderInstanceId.make("codex"),
           driver: CODEX_DRIVER,
@@ -609,9 +619,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ),
               Effect.as(threadInput.providerThread),
             ),
-          startTurn: () => options.startTurn ?? Effect.void,
-          resumeTurn: () => options.startTurn ?? Effect.void,
-          compactThread: () => options.startTurn ?? Effect.void,
+          startTurn,
+          resumeTurn: startTurn,
+          compactThread: startTurn,
           ...(options.prepareCompaction === undefined
             ? {}
             : {
@@ -706,6 +716,8 @@ function layerTest(input: {
   readonly runtimeIdleTimeoutMs?: number;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly turnLearnings?: Array<readonly [string | undefined, boolean | undefined]>;
+  readonly learningRecallLayer?: Layer.Layer<LearningRecall.LearningRecall>;
   readonly prepareCompaction?: ProviderAdapter.ProviderAdapterSessionRuntime["prepareCompaction"];
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
@@ -778,6 +790,7 @@ function layerTest(input: {
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.turnLearnings === undefined ? {} : { turnLearnings: input.turnLearnings }),
       ...(input.prepareCompaction === undefined
         ? {}
         : { prepareCompaction: input.prepareCompaction }),
@@ -861,6 +874,7 @@ function layerTest(input: {
           input.installationGateLayer ?? ProviderInstallationGate.layer,
           ThreadCommandExecutor.layer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
+          ...(input.learningRecallLayer === undefined ? [] : [input.learningRecallLayer]),
           layerTestProjectService,
           ...(input.portDiscoveryLayer === undefined ? [] : [input.portDiscoveryLayer]),
           ...(input.toolCallSweepGate === undefined
@@ -1674,6 +1688,136 @@ it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake"
         }),
       ),
     );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 gives a turn its thread's learnings", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const turnLearnings: Array<readonly [string | undefined, boolean | undefined]> = [];
+    // A new conversation picks by the user's own words; any other keeps what it already had.
+    const learningRecallLayer = Layer.succeed(LearningRecall.LearningRecall, {
+      blockForThread: ({ firstMessage }) => Effect.succeed(firstMessage ?? "kept"),
+      search: () => Effect.succeed([]),
+    });
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-learnings");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const runtime = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+      const turn: ProviderAdapter.ProviderAdapterTurnInput = {
+        appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+        threadId,
+        runId,
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+        rootNodeId: idAllocator.derive.rootNode({ runId }),
+        providerThread: makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-learnings",
+        }),
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+          text: "handoff: fix the tests",
+          attachments: [],
+        },
+        inlineContextLength: "handoff: ".length,
+        modelSelection,
+        runtimePolicy,
+      };
+      yield* runtime.startTurn(turn);
+      // An earlier attempt never reached the provider, so its conversation is still new.
+      yield* runtime.startTurn({ ...turn, runOrdinal: 2, nativeThreadHasTurns: false });
+      yield* runtime.startTurn({ ...turn, runOrdinal: 2 });
+      yield* runtime.compactThread!(turn);
+      assert.deepEqual(turnLearnings.splice(0), [
+        ["fix the tests", false],
+        ["fix the tests", false],
+        ["kept", true],
+        ["kept", true],
+      ]);
+
+      // The turn after a compaction must give them again, and only that one.
+      const endTurn = Effect.fnUntraced(function* (ordinal: number, compacted: boolean) {
+        const providerTurnId = idAllocator.derive.providerTurn({
+          driver: CODEX_DRIVER,
+          nativeTurnId: `native-learnings-${ordinal}`,
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-turn.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: {
+                id: providerTurnId,
+                providerThreadId: turn.providerThread.id,
+                nodeId: turn.rootNodeId,
+                runAttemptId: null,
+                nativeTurnRef: null,
+                ordinal,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+            ...(compacted
+              ? [
+                  turnItemUpdatedEvent(`event-compaction-${ordinal}`, {
+                    id: TurnItemId.make(`compaction-${ordinal}`),
+                    threadId,
+                    runId: null,
+                    nodeId: null,
+                    providerThreadId: turn.providerThread.id,
+                    providerTurnId,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal,
+                    type: "compaction",
+                    driver: CODEX_DRIVER,
+                    status: "completed",
+                    title: null,
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                  }),
+                ]
+              : []),
+          ],
+        });
+      });
+      yield* endTurn(1, true);
+      yield* runtime.startTurn({ ...turn, runOrdinal: 3 });
+      yield* endTurn(2, false);
+      yield* runtime.startTurn({ ...turn, runOrdinal: 4 });
+      assert.deepEqual(turnLearnings, [
+        ["kept", false],
+        ["kept", true],
+      ]);
+    }).pipe(Effect.provide(layerTest({ state, turnLearnings, learningRecallLayer })));
   }),
 );
 
